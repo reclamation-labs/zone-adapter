@@ -1,0 +1,43 @@
+name: Qualification
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install verified toolchain version
+        run: rustup toolchain install 1.100.0 --profile minimal --component rustfmt --component clippy
+      - name: Fetch dependencies
+        run: cargo +1.100.0 fetch --locked
+      - name: Format
+        run: cargo +1.100.0 fmt --all -- --check
+      - name: Lint
+        run: cargo +1.100.0 clippy --offline --locked --all-targets -- -D warnings
+      - name: Debug tests
+        run: cargo +1.100.0 test --offline --locked
+      - name: Release tests
+        run: cargo +1.100.0 test --offline --locked --release
+      - name: Documentation
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo +1.100.0 doc --offline --locked --no-deps

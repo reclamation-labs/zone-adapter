@@ -1,0 +1,19 @@
+# Local editor and operating-system files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+__pycache__/
+
+# Local environment configuration
+.env
+.env.local
+
+# Rust build output
+/target/
+
+# Your own settings, secrets and data
+/adapter.json
+/match-engine.json
+/*.txt
+/ratings/

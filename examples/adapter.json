@@ -1,0 +1,22 @@
+{
+  "zone": {
+    "address": "127.0.0.1:5000",
+    "name": "MatchBot",
+    "password": { "env": "ZONE_PASSWORD" },
+    "arena": "duel"
+  },
+  "match_engine": {
+    "address": "127.0.0.1:7411",
+    "token": { "env": "MATCH_ENGINE_TOKEN" },
+    "server": "my-zone"
+  },
+  "fields": {
+    "1": { "teams": [100, 101], "spawns": [[300, 300], [360, 300]] },
+    "2": { "teams": [200, 201], "spawns": [[600, 600], [660, 600]] }
+  },
+  "modes": [
+    { "format": "eg-baseduel-4v4", "names": ["4v4", "bd"], "win": { "rounds": 5 } },
+    { "format": "svs-1v1", "names": ["1v1"], "win": { "rounds": 1, "lives": 5 } }
+  ],
+  "staff": ["YourName"]
+}

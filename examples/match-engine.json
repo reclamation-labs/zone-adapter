@@ -1,0 +1,13 @@
+{
+  "address": "127.0.0.1:7411",
+  "token": { "env": "MATCH_ENGINE_TOKEN" },
+  "data_folder": "ratings",
+  "formats": [
+    { "mode": "eg-baseduel-4v4", "ready_ms": 20000 },
+    { "mode": "svs-1v1" }
+  ],
+  "places": [
+    { "server": "my-zone", "arena": "duel", "slot": "1" },
+    { "server": "my-zone", "arena": "duel", "slot": "2" }
+  ]
+}

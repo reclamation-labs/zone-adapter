@@ -1,0 +1,24 @@
+[package]
+name = "zone-adapter"
+version = "0.1.0"
+authors = ["Reclamation Labs LLC <support@subspacereclamation.com>"]
+edition = "2024"
+rust-version = "1.100.0"
+publish = false
+license = "MIT"
+description = "Brings Match Engine to SubSpace zones as a bot, without a change to the zone's server"
+repository = "https://github.com/reclamation-labs/zone-adapter"
+readme = "README.md"
+
+[dependencies]
+serde_json = "1"
+# Maps come compressed, and a zone may ask for a checksum of its map.
+miniz_oxide = "0.8"
+ctrlc = { version = "3", features = ["termination"] }
+
+# The tests play against the real thing.
+[dev-dependencies]
+match-engine-server = { git = "https://github.com/reclamation-labs/match-engine-server", tag = "v0.2.0" }
+
+[lints.rust]
+unsafe_code = "forbid"
