@@ -1,0 +1,21 @@
+{
+  "zone": {
+    "address": "127.0.0.1:5000",
+    "name": "MatchBot",
+    "password": { "env": "ZONE_PASSWORD" },
+    "arena": "events"
+  },
+  "match_engine": {
+    "address": "127.0.0.1:7411",
+    "token": { "env": "MATCH_ENGINE_TOKEN" },
+    "server": "my-zone"
+  },
+  "fields": {
+    "1": { "teams": [100, 101], "spawns": [[300, 300], [360, 300]] }
+  },
+  "modes": [
+    { "format": "race-1v1", "names": ["race"], "win": "staff" },
+    { "format": "event-3v3", "names": ["event"], "win": "staff" }
+  ],
+  "staff": ["YourName"]
+}

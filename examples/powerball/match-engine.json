@@ -1,0 +1,9 @@
+{
+  "address": "127.0.0.1:7411",
+  "token": {
+    "env": "MATCH_ENGINE_TOKEN"
+  },
+  "data_folder": "ratings",
+  "formats": [{ "mode": "pb-4v4" }, { "mode": "pb-5v5" }],
+  "places": [{ "server": "my-zone", "arena": "pb", "slot": "1" }]
+}

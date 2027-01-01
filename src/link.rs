@@ -18,6 +18,7 @@ const WINDOW: u32 = 64;
 const AHEAD: u32 = 512;
 const RESEND_MS: u64 = 700;
 const SYNC_MS: u64 = 5_000;
+const FIRST_SYNC_MS: u64 = 500;
 /// Nothing at all for so long, and the connection is gone.
 const SILENCE_MS: u64 = 30_000;
 /// Largest message out of pieces. Maps are the largest thing a zone sends.
@@ -77,6 +78,8 @@ pub struct Link {
     last_sync_ms: u64,
     last_hello_ms: u64,
     was_asked: bool,
+    /// How far the clock of the other end is ahead of ours.
+    ahead: Option<u32>,
     sent: u32,
     received: u32,
 }
@@ -120,6 +123,7 @@ impl Link {
             last_sync_ms: now_ms,
             last_hello_ms: now_ms,
             was_asked: false,
+            ahead: None,
             sent: 0,
             received: 0,
         }
@@ -210,6 +214,12 @@ impl Link {
         self.was_asked
     }
 
+    /// The time of the other end, once it said it.
+    pub fn their_time(&self, now_ms: u64) -> Option<u32> {
+        let ahead = self.ahead?;
+        Some(game_time(now_ms).wrapping_add(ahead) & 0x7FFF_FFFF)
+    }
+
     pub fn close(&mut self) {
         if self.state == LinkState::Open {
             self.push(vec![0, core::GOODBYE]);
@@ -254,7 +264,10 @@ impl Link {
         for datagram in late {
             self.push(datagram);
         }
-        if now_ms.saturating_sub(self.last_sync_ms) >= SYNC_MS {
+        // The first answer is needed soon: zones take who has a wrong time for
+        // somebody with a bad connection.
+        let wait = self.ahead.map_or(FIRST_SYNC_MS, |_| SYNC_MS);
+        if now_ms.saturating_sub(self.last_sync_ms) >= wait {
             self.last_sync_ms = now_ms;
             let mut sync = vec![0, core::SYNC];
             sync.extend(game_time(now_ms).to_le_bytes());
@@ -354,6 +367,13 @@ impl Link {
                 answer.extend(theirs.to_le_bytes());
                 answer.extend(game_time(now_ms).to_le_bytes());
                 self.push(answer);
+            }
+            core::SYNC_ANSWER => {
+                if let (Some(asked), Some(theirs)) = (word(data, 2), word(data, 6)) {
+                    // It was half the way there when they wrote it.
+                    let way = game_time(now_ms).wrapping_sub(asked) / 2;
+                    self.ahead = Some(theirs.wrapping_sub(asked.wrapping_add(way)));
+                }
             }
             core::GOODBYE => self.state = LinkState::Closed,
             core::PIECE | core::LAST_PIECE => {

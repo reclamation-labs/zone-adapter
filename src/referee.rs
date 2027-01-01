@@ -9,14 +9,17 @@
 mod commands;
 mod course;
 mod engine;
+mod group;
+mod places;
+mod texts;
 mod zone;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde_json::{Value, json};
 
-use crate::fight::{Fight, Step};
-use crate::settings::{Settings, Win};
+use crate::fight::{At, Fight, Step};
+use crate::settings::{Base, Field, Settings, Tile};
 use crate::zone::{Pilot, Said, WATCHING, ZoneEvent};
 
 type Pilots = BTreeMap<u16, Pilot>;
@@ -36,6 +39,8 @@ pub enum Do {
     Order(u16, String),
     /// Out of the ship, until the next round or for good.
     Watch(u16),
+    /// Look at this pilot, whom we expect at this tile.
+    Look { id: u16, x: u16, y: u16 },
     /// A request for Match Engine Server. The `id` is in it.
     Ask(Value),
 }
@@ -46,7 +51,8 @@ enum Asked {
     Hello,
     Quiet,
     Join {
-        name: String,
+        /// Who asked for it, and the others of the group.
+        names: Vec<String>,
         mode: usize,
         again: bool,
     },
@@ -61,6 +67,7 @@ enum Asked {
     Top {
         to: String,
         mode: usize,
+        page: usize,
     },
     Teams {
         to: String,
@@ -115,9 +122,86 @@ struct Player {
     respawn_ms: Option<u64>,
     /// When we saw them on a wrong frequency first.
     astray_since: Option<u64>,
+    /// Where they were last, and when we heard of it.
+    spot: Option<Tile>,
+    heard_ms: u64,
+    /// Whether they were out of safe zones, and away from the start of the
+    /// others, in this round.
+    was_outside: bool,
+    was_away: bool,
+    /// How often they came back, and lost the connection, in this match.
+    returns: u32,
+    drops: u32,
+    /// Whether the arena thinks that they are missing, and since when.
+    said_missing: bool,
+    said_ms: Option<u64>,
+    /// When we told them that they left, and that they are back.
+    left_ms: Option<u64>,
+    welcome_ms: Option<u64>,
+    /// When we sent them out of their ship.
+    watch_ms: Option<u64>,
+    /// Since when they watch and should fly.
+    idle_ms: Option<u64>,
+    /// When they came into the arena, during this match.
+    came_ms: Option<u64>,
+    /// The first of the last orders to them, and how many there were.
+    orders: (u64, u32),
 }
 
 impl Player {
+    fn new(name: String) -> Self {
+        Self {
+            name,
+            home: None,
+            ship: 0,
+            is_benched: false,
+            missing_since: None,
+            away_ms: 0,
+            respawn_ms: None,
+            astray_since: None,
+            spot: None,
+            heard_ms: 0,
+            was_outside: false,
+            was_away: false,
+            returns: 0,
+            drops: 0,
+            said_missing: false,
+            said_ms: None,
+            left_ms: None,
+            welcome_ms: None,
+            watch_ms: None,
+            idle_ms: None,
+            came_ms: None,
+            orders: (0, 0),
+        }
+    }
+
+    /// Whether an order can go out now. Who changes ships without a pause
+    /// has to wait until we look for those who are astray.
+    fn may_order(&mut self, now_ms: u64) -> bool {
+        let (since, count) = self.orders;
+        self.orders = if since + 2_000 <= now_ms {
+            (now_ms, 1)
+        } else {
+            (since, count + 1)
+        };
+        self.orders.1 <= 3
+    }
+
+    /// The same for an order to watch. The zone needs a moment for it.
+    fn may_watch(&mut self, now_ms: u64) -> bool {
+        let may = self.watch_ms.is_none_or(|at| at + 2_000 <= now_ms);
+        if may {
+            self.watch_ms = Some(now_ms);
+        }
+        may
+    }
+
+    /// Whether our last order to watch may still be on its way.
+    fn is_sent_out(&self, now_ms: u64) -> bool {
+        self.watch_ms.is_some_and(|at| at + 3_000 > now_ms)
+    }
+
     /// Where they are before the match moves them.
     fn remember(&mut self, pilots: &Pilots) {
         if self.home.is_none()
@@ -137,10 +221,16 @@ struct Match {
     players: Vec<Vec<Player>>,
     fight: Fight,
     result: Option<Value>,
+    /// The base of the first round, and how many rounds came after it.
+    base: usize,
+    turn: usize,
+    began_ms: Option<u64>,
+    /// Whether the zone said where anybody is.
+    has_places: bool,
 }
 
 impl Match {
-    fn seat_of(&self, name: &str) -> Option<(usize, usize)> {
+    fn seat_of(&self, name: &str) -> Option<At> {
         self.players.iter().enumerate().find_map(|(side, players)| {
             let seat = players.iter().position(|p| same(&p.name, name))?;
             Some((side, seat))
@@ -149,6 +239,13 @@ impl Match {
 
     fn all(&self) -> impl Iterator<Item = &Player> {
         self.players.iter().flatten()
+    }
+
+    fn all_seats(&self) -> impl Iterator<Item = (At, &Player)> {
+        self.players.iter().enumerate().flat_map(|(side, players)| {
+            let seats = players.iter().enumerate();
+            seats.map(move |(seat, player)| ((side, seat), player))
+        })
     }
 
     fn is_playing(&self) -> bool {
@@ -168,7 +265,7 @@ impl Match {
     }
 
     fn score(&self) -> String {
-        let score: Vec<String> = self.fight.score.iter().map(u32::to_string).collect();
+        let score: Vec<String> = self.fight.score().iter().map(u32::to_string).collect();
         score.join("-")
     }
 }
@@ -180,6 +277,21 @@ struct Stray {
     is_benched: bool,
 }
 
+/// What a pilot had of the patience of the bot.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Used {
+    Short,
+    Long,
+    Warned,
+}
+
+/// What a member of the staff said about a match, until they say it again.
+struct Decision {
+    reference: String,
+    winner: Option<usize>,
+    until_ms: u64,
+}
+
 pub struct Referee {
     settings: Settings,
     matches: BTreeMap<String, Match>,
@@ -188,6 +300,23 @@ pub struct Referee {
     queued: BTreeMap<String, usize>,
     /// What they queued for last, for the engine may put them back.
     last_mode: BTreeMap<String, usize>,
+    /// Friends who queue together, by the names of the zone.
+    groups: Vec<Vec<String>>,
+    invitations: Vec<group::Invitation>,
+    /// Who queued under the name of a group, for what the engine says of it.
+    parties: BTreeMap<String, Vec<String>>,
+    /// What the engine says about our modes.
+    formats: BTreeMap<usize, Value>,
+    /// Modes that the engine does not have, or that do not fit our fields.
+    closed: BTreeSet<usize>,
+    decisions: BTreeMap<String, Decision>,
+    /// The base of each field that is next.
+    next_base: BTreeMap<String, usize>,
+    looks: usize,
+    look_ms: u64,
+    is_deaf: bool,
+    /// Who heard our welcome, and when.
+    welcomed: BTreeMap<String, u64>,
     asked: BTreeMap<u64, Asked>,
     next_ask: u64,
     /// The run of the engine, while it is connected.
@@ -196,7 +325,7 @@ pub struct Referee {
     is_open: bool,
     last_ping_ms: u64,
     /// When pilots gave their last commands, so nobody can make the bot shout.
-    recent: BTreeMap<String, VecDeque<u64>>,
+    recent: BTreeMap<String, VecDeque<(u64, Used)>>,
     /// When everybody heard of even teams last.
     teams_ms: Option<u64>,
     out: Vec<Do>,
@@ -229,6 +358,17 @@ impl Referee {
             strays: Vec::new(),
             queued: BTreeMap::new(),
             last_mode: BTreeMap::new(),
+            groups: Vec::new(),
+            invitations: Vec::new(),
+            parties: BTreeMap::new(),
+            formats: BTreeMap::new(),
+            closed: BTreeSet::new(),
+            decisions: BTreeMap::new(),
+            next_base: BTreeMap::new(),
+            looks: 0,
+            look_ms: 0,
+            is_deaf: false,
+            welcomed: BTreeMap::new(),
             asked: BTreeMap::new(),
             next_ask: 1,
             run: None,

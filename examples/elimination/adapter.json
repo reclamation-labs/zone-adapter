@@ -1,0 +1,40 @@
+{
+  "zone": {
+    "address": "127.0.0.1:5000",
+    "name": "MatchBot",
+    "password": { "env": "ZONE_PASSWORD" },
+    "arena": "elim"
+  },
+  "match_engine": {
+    "address": "127.0.0.1:7411",
+    "token": { "env": "MATCH_ENGINE_TOKEN" },
+    "server": "my-zone"
+  },
+  "fields": {
+    "1": { "teams": [100, 101], "spawns": [[400, 500], [620, 500]] },
+    "2": { "teams": [200, 201], "spawns": [[400, 800], [620, 800]] }
+  },
+  "modes": [
+    {
+      "format": "tw-warbird-1v1",
+      "names": ["1v1"],
+      "win": { "elimination": 10 },
+      "ship": 1
+    },
+    {
+      "format": "tw-warbird-4v4",
+      "names": ["4v4", "wb"],
+      "win": { "elimination": 10 },
+      "ship": 1,
+      "match_minutes": 30
+    },
+    {
+      "format": "tw-javelin-4v4",
+      "names": ["jav"],
+      "win": { "elimination": 10 },
+      "ship": 2,
+      "match_minutes": 30
+    }
+  ],
+  "staff": ["YourName"]
+}

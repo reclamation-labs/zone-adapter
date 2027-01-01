@@ -6,7 +6,7 @@ use std::path::Path;
 use std::process::Command;
 
 use serde_json::{Value, json};
-use zone_adapter::settings::{Secret, Settings, Win};
+use zone_adapter::settings::{Secret, Settings};
 
 fn example() -> Value {
     serde_json::from_str(include_str!("../examples/adapter.json")).unwrap()
@@ -16,14 +16,31 @@ fn parse(value: &Value) -> Result<Settings, String> {
     Settings::parse(&value.to_string(), Path::new("/etc/zone")).map_err(|e| e.to_string())
 }
 
+/// Each adapter.json has a match-engine.json beside it.
 #[test]
-fn the_example_is_right_and_belongs_to_the_one_of_the_match_server() {
-    let ours = parse(&example()).unwrap();
-    assert_eq!(ours.modes[1].win, Win::Rounds { to: 1, lives: 5 });
+fn the_examples_are_right_and_belong_together() {
+    let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    let mut count = 0;
+    for entry in std::fs::read_dir(&examples).unwrap() {
+        let folder = entry.unwrap().path();
+        if folder.is_dir() {
+            belong_together(&folder);
+            count += 1;
+        }
+    }
+    assert_eq!(count, 6);
+    belong_together(&examples);
+    assert_eq!(parse(&example()).unwrap().modes[1].win.lives(), 5);
+}
+
+fn belong_together(folder: &Path) {
+    println!("{}", folder.display());
+    let read = |name: &str| std::fs::read_to_string(folder.join(name)).unwrap();
+    let ours = Settings::parse(&read("adapter.json"), folder).unwrap();
     assert!(ours.ready_check);
-    let theirs = include_str!("../examples/match-engine.json");
-    match_engine_server::settings::Settings::parse(theirs, Path::new("")).unwrap();
-    let theirs: Value = serde_json::from_str(theirs).unwrap();
+    let theirs = read("match-engine.json");
+    match_engine_server::settings::Settings::parse(&theirs, Path::new("")).unwrap();
+    let theirs: Value = serde_json::from_str(&theirs).unwrap();
     assert_eq!(theirs["address"], json!(ours.engine_address));
     for place in theirs["places"].as_array().unwrap() {
         assert_eq!(
@@ -38,7 +55,8 @@ fn the_example_is_right_and_belongs_to_the_one_of_the_match_server() {
         .iter()
         .zip(&ours.modes)
     {
-        assert_eq!(format["mode"], json!(mode.format));
+        let name = format.get("mode").unwrap_or(&format["name"]);
+        assert_eq!(*name, json!(mode.format));
     }
 }
 
@@ -112,6 +130,97 @@ fn mistakes_are_named() {
         assert!(!why.contains("secret\""), "{why}");
     }
     assert!(Settings::parse("{", Path::new("")).is_err());
+}
+
+/// The same for the settings of 0.2.0.
+#[test]
+fn mistakes_in_bases_and_words_are_named() {
+    let base = |waits: Value| json!({ "spawns": [[300, 300], [360, 300]], "waits": waits });
+    let waits = json!([[10, 10], [20, 10]]);
+    let cases: [(&str, Value, &str); 15] = [
+        (
+            "/modes",
+            json!([{ "format": "race", "win": "staff", "match_minutes": 5 }]),
+            "modes[0].match_minutes: cannot go with \"staff\"",
+        ),
+        (
+            "/modes/0/win",
+            json!("flags"),
+            "modes[0].win: must have one of",
+        ),
+        (
+            "/modes/0/win",
+            json!({ "rounds": 1, "dead": "gone" }),
+            "modes[0].win.dead: must be \"watch\" or \"wait\"",
+        ),
+        (
+            "/modes/0/win",
+            json!({ "rounds": 1, "dead": "wait" }),
+            "modes[0].win.dead: who is out needs \"waits\" in every base of field 1",
+        ),
+        (
+            "/modes/0/win",
+            json!({ "rounds": 1, "reach_tiles": 60 }),
+            "modes[0].win.reach_tiles: two starts in field 1",
+        ),
+        (
+            "/modes/0/win",
+            json!({ "rounds": 1, "decide_ms": 10_001 }),
+            "modes[0].win.decide_ms: must be a whole number from 0 to 10000",
+        ),
+        (
+            "/modes/0/win",
+            json!({ "elimination": 3, "safe_is_out": true }),
+            "modes[0].win.safe_is_out: is not a setting",
+        ),
+        (
+            "/modes/0/win",
+            json!({ "kills": 0 }),
+            "modes[0].win.kills: must be a whole number",
+        ),
+        (
+            "/fields/1",
+            json!({ "teams": [1, 2], "bases": [] }),
+            "fields.1.bases: is empty",
+        ),
+        (
+            "/fields/1",
+            json!({ "teams": [1, 2], "bases": [base(json!([[1, 1]]))] }),
+            "fields.1.bases[0].waits: must have a place for each spawn",
+        ),
+        (
+            "/fields/1",
+            json!({ "teams": [1, 2, 3], "bases": [base(waits.clone())] }),
+            "fields.1: needs two or more teams, and a spawn for each",
+        ),
+        (
+            "/fields/1",
+            json!({ "teams": [1, 2], "bases": [base(waits)], "spawns": [[1, 1], [9, 9]] }),
+            "fields.1.spawns: is not a setting",
+        ),
+        (
+            "/texts",
+            json!({ "name": "a\nb" }),
+            "texts.name: must be one line",
+        ),
+        (
+            "/texts",
+            json!({ "welcome": "x".repeat(201) }),
+            "texts.welcome: must be one line of up to 200",
+        ),
+        (
+            "/texts",
+            json!({ "info": vec!["a"; 11] }),
+            "texts.info: has more than 10 lines",
+        ),
+    ];
+    for (path, value, expected) in cases {
+        let mut settings = example();
+        let (parent, field) = path.rsplit_once('/').unwrap();
+        settings.pointer_mut(parent).unwrap()[field] = value;
+        let why = parse(&settings).unwrap_err();
+        assert!(why.starts_with(expected), "{why}");
+    }
 }
 
 #[test]

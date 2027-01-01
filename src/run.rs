@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use crate::engine::{Engine, Heard};
 use crate::referee::{Do, Referee};
 use crate::settings::Settings;
-use crate::zone::{Login, MAX_PASSWORD, Pilot, WATCHING, Zone, ZoneEvent};
+use crate::zone::{Login, MAX_PASSWORD, Pilot, Spot, WATCHING, Zone, ZoneEvent};
 
 /// The map comes in first and holds up everything behind it. After this time
 /// we open without it.
@@ -281,7 +281,9 @@ impl Bot {
 /// bears.
 struct Outbox {
     orders: VecDeque<Do>,
-    /// About matches. These go first.
+    /// To a whole side, such as GO! These go first.
+    calls: VecDeque<Do>,
+    /// To one pilot about their match.
     chat: VecDeque<Do>,
     /// To pilots who asked something.
     answers: VecDeque<Do>,
@@ -291,11 +293,16 @@ struct Outbox {
 
 impl Outbox {
     /// More waiting answers than this would come too late to be of use.
-    const MOST_ANSWERS: usize = 30;
+    const MOST_ANSWERS: usize = 40;
+    /// The same for one pilot and what they hear about their match.
+    const MOST_EACH: usize = 8;
+    /// The same for the arena.
+    const MOST_NEWS: usize = 100;
 
     fn new(lines_per_s: u32, chat_limit: u32) -> Self {
         Self {
             orders: VecDeque::new(),
+            calls: VecDeque::new(),
             chat: VecDeque::new(),
             answers: VecDeque::new(),
             speed: Speed::new(lines_per_s),
@@ -305,24 +312,52 @@ impl Outbox {
 
     fn put(&mut self, one: Do) {
         match one {
-            Do::Tell(..) | Do::TellSide(..) => self.chat.push_back(one),
+            Do::TellSide(..) => self.calls.push_back(one),
+            Do::Tell(to, _) => {
+                let is_same = |other: &&Do| matches!(other, Do::Tell(id, _) if *id == to);
+                if self.chat.iter().filter(is_same).count() < Self::MOST_EACH {
+                    self.chat.push_back(one);
+                }
+            }
             Do::Answer(..) if self.answers.len() < Self::MOST_ANSWERS => {
                 self.answers.push_back(one);
             }
             Do::Answer(..) | Do::Ask(_) => {}
-            Do::Announce(_) | Do::Order(..) | Do::Watch(_) => self.orders.push_back(one),
+            Do::Announce(_) => {
+                let is_news = |other: &&Do| matches!(other, Do::Announce(_));
+                if self.orders.iter().filter(is_news).count() < Self::MOST_NEWS {
+                    self.orders.push_back(one);
+                }
+            }
+            Do::Look { .. } => {
+                // Only the last one is of use.
+                self.orders
+                    .retain(|other| !matches!(other, Do::Look { .. }));
+                self.orders.push_back(one);
+            }
+            Do::Order(..) | Do::Watch(_) => self.orders.push_back(one),
         }
     }
 
     fn is_empty(&self) -> bool {
-        self.orders.is_empty() && self.chat.is_empty() && self.answers.is_empty()
+        self.orders.is_empty() && !self.has_lines()
+    }
+
+    fn has_lines(&self) -> bool {
+        !(self.calls.is_empty() && self.chat.is_empty() && self.answers.is_empty())
     }
 
     fn clear(&mut self) {
         self.orders.clear();
+        self.calls.clear();
         self.chat.clear();
         self.answers.clear();
         self.talk.forget();
+    }
+
+    fn next_line(&mut self) -> Option<Do> {
+        let queues = [&mut self.calls, &mut self.chat, &mut self.answers];
+        queues.into_iter().find_map(VecDeque::pop_front)
     }
 
     fn send(&mut self, zone: &mut Zone, now_ms: u64) {
@@ -331,14 +366,20 @@ impl Outbox {
                 Some(Do::Announce(line)) => zone.announce(&line),
                 Some(Do::Order(id, line)) => zone.order(id, &line),
                 Some(Do::Watch(id)) => zone.send_to_watch(id),
+                Some(Do::Look { id, x, y }) => {
+                    let at = Spot {
+                        x,
+                        y,
+                        is_safe: false,
+                    };
+                    zone.watch(id);
+                    zone.place(at, now_ms);
+                }
                 _ => {}
             }
         }
-        while !(self.chat.is_empty() && self.answers.is_empty())
-            && self.talk.allows(zone.taken(), now_ms)
-        {
-            let next = self.chat.pop_front();
-            match next.or_else(|| self.answers.pop_front()) {
+        while self.has_lines() && self.talk.allows(zone.taken(), now_ms) {
+            match self.next_line() {
                 Some(Do::Tell(id, line) | Do::Answer(id, line)) => zone.tell(id, &line),
                 Some(Do::TellSide(id, line)) => zone.tell_side(id, &line),
                 _ => {}
@@ -450,5 +491,36 @@ mod tests {
         talk.said(3);
         assert!(!talk.allows(3, 11_000));
         assert!(talk.allows(3, 10_000 + Talk::WINDOW_MS));
+    }
+
+    /// However slow the zone wants it, looking around does not pile up.
+    #[test]
+    fn one_look_waits_at_most() {
+        for per_s in [1, 3, 30] {
+            let mut outbox = Outbox::new(per_s, 8);
+            for x in 1..=50 {
+                outbox.put(Do::Look { id: 1, x, y: 1 });
+                outbox.put(Do::Order(1, "*shipreset".to_string()));
+            }
+            let is_look = |one: &&Do| matches!(one, Do::Look { .. });
+            let looks: Vec<&Do> = outbox.orders.iter().filter(is_look).collect();
+            assert_eq!(looks, [&Do::Look { id: 1, x: 50, y: 1 }]);
+        }
+    }
+
+    /// A match hears GO! before one pilot hears about themselves, and nobody
+    /// has more than a few lines waiting.
+    #[test]
+    fn lines_for_one_do_not_hold_up_a_match() {
+        let mut outbox = Outbox::new(30, 8);
+        for _ in 0..1_000 {
+            outbox.put(Do::Tell(1, "Welcome back.".to_string()));
+        }
+        outbox.put(Do::Tell(2, "Type !yes".to_string()));
+        outbox.put(Do::TellSide(3, "GO!".to_string()));
+        assert_eq!(outbox.next_line(), Some(Do::TellSide(3, "GO!".to_string())));
+        let waiting: Vec<Do> = std::iter::from_fn(|| outbox.next_line()).collect();
+        assert!(waiting.len() < 20, "{} lines", waiting.len());
+        assert!(waiting.contains(&Do::Tell(2, "Type !yes".to_string())));
     }
 }

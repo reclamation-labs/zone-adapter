@@ -1,6 +1,6 @@
 [package]
 name = "zone-adapter"
-version = "0.1.0"
+version = "0.2.0"
 authors = ["Reclamation Labs LLC <support@subspacereclamation.com>"]
 edition = "2024"
 rust-version = "1.100.0"

@@ -1,0 +1,31 @@
+{
+  "zone": {
+    "address": "127.0.0.1:5000",
+    "name": "MatchBot",
+    "password": { "env": "ZONE_PASSWORD" },
+    "arena": "pb"
+  },
+  "match_engine": {
+    "address": "127.0.0.1:7411",
+    "token": { "env": "MATCH_ENGINE_TOKEN" },
+    "server": "my-zone"
+  },
+  "fields": {
+    "1": { "teams": [0, 1], "spawns": [[420, 512], [600, 512]] }
+  },
+  "modes": [
+    {
+      "format": "pb-4v4",
+      "names": ["4v4"],
+      "win": { "goals": 6, "ahead": 2 },
+      "match_minutes": 30
+    },
+    {
+      "format": "pb-5v5",
+      "names": ["5v5"],
+      "win": { "goals": 6, "ahead": 2 },
+      "match_minutes": 30
+    }
+  ],
+  "staff": ["YourName"]
+}

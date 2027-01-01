@@ -45,13 +45,20 @@ fn sides(list: &[&[&str]]) -> Value {
 
 impl Desk {
     fn new(per_side: &str) -> Self {
-        let settings = json!({
+        Self::with(json!({
+            "modes": [{ "format": "f", "names": [per_side], "win": { "rounds": 2 } }],
+        }))
+    }
+    fn with(changes: Value) -> Self {
+        let mut settings = json!({
             "zone": { "address": "x:1", "name": "MatchBot", "password": { "env": "U" } },
             "match_engine": { "address": "x:2", "token": { "env": "U" }, "server": "s" },
             "fields": { "1": { "teams": [10, 11], "spawns": [[100, 200], [300, 400]] } },
-            "modes": [{ "format": "f", "names": [per_side], "win": { "rounds": 2 } }],
             "staff": ["Boss"], "countdown_s": 1,
         });
+        for (field, value) in changes.as_object().unwrap() {
+            settings[field] = value.clone();
+        }
         let mut desk = Self {
             r: Referee::new(Settings::parse(&settings.to_string(), Path::new("")).unwrap()),
             pilots: Pilots::new(),

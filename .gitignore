@@ -11,6 +11,7 @@ __pycache__/
 
 # Rust build output
 /target/
+/dist/
 
 # Your own settings, secrets and data
 /adapter.json

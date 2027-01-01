@@ -1,0 +1,12 @@
+{
+  "address": "127.0.0.1:7411",
+  "token": {
+    "env": "MATCH_ENGINE_TOKEN"
+  },
+  "data_folder": "ratings",
+  "formats": [
+    { "name": "race-1v1", "sides": 2, "players": 1, "rating": "elo" },
+    { "name": "event-3v3", "sides": 2, "players": 3, "rating": { "mmr": "openskill" } }
+  ],
+  "places": [{ "server": "my-zone", "arena": "events", "slot": "1" }]
+}

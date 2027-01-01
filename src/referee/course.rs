@@ -3,10 +3,13 @@
 //! The course of a match, from its forming to everybody being home again.
 
 use super::engine::shown_name;
+use super::zone::MOST_RETURNS;
 use super::*;
 
 /// From lining up to the next round.
 const AGAIN_MS: u64 = 4_000;
+/// How long we try to get somebody into a ship.
+const IDLE_MS: u64 = 10_000;
 
 impl Referee {
     pub(super) fn formed(&mut self, line: &Value, pilots: &Pilots) {
@@ -21,16 +24,7 @@ impl Referee {
             .iter()
             .map(|side| {
                 let players = side.as_array().unwrap_or(&empty);
-                let one = |p: &Value| Player {
-                    name: shown_name(pilots, text(p, "player")),
-                    home: None,
-                    ship: 0,
-                    is_benched: false,
-                    missing_since: None,
-                    away_ms: 0,
-                    respawn_ms: None,
-                    astray_since: None,
-                };
+                let one = |p: &Value| Player::new(shown_name(pilots, text(p, "player")));
                 players.iter().map(one).collect()
             })
             .collect();
@@ -44,7 +38,7 @@ impl Referee {
         };
         let rules = &self.settings.modes[mode];
         let sizes: Vec<usize> = sides.iter().map(Vec::len).collect();
-        let fight = Fight::new(rules.win, &sizes, rules.round_ms, rules.match_ms);
+        let fight = Fight::new(rules.win.fresh(), &sizes, rules.round_ms, rules.match_ms);
         let shown = rules.names[0].clone();
         let one = Match {
             reference: reference.clone(),
@@ -56,6 +50,10 @@ impl Referee {
             players: sides,
             fight,
             result: None,
+            base: 0,
+            turn: 0,
+            began_ms: None,
+            has_places: false,
         };
         let names: Vec<String> = one.all().map(|p| p.name.clone()).collect();
         let versus = |name: &dyn Fn(usize) -> String| -> String {
@@ -115,15 +113,27 @@ impl Referee {
     }
 
     /// Ship, team and corner for everybody who is there, or for one.
-    pub(super) fn line_up(&mut self, reference: &str, pilots: &Pilots, only: Option<&str>) {
+    pub(super) fn line_up(
+        &mut self,
+        reference: &str,
+        pilots: &Pilots,
+        only: Option<&str>,
+        now_ms: u64,
+    ) {
         let Some(one) = self.matches.get_mut(reference) else {
             return;
         };
         let field = &self.settings.fields[&one.slot];
         let fixed = self.settings.modes[one.mode].ship;
+        let corners: Vec<Vec<Tile>> = (0..one.players.len())
+            .map(|side| {
+                let seats = 0..one.players[side].len();
+                seats.map(|seat| one.corner(field, (side, seat))).collect()
+            })
+            .collect();
         for (side, players) in one.players.iter_mut().enumerate() {
             for (seat, player) in players.iter_mut().enumerate() {
-                let state = &one.fight.sides[side][seat];
+                let state = one.fight.seat((side, seat));
                 let Some(id) = find(pilots, &player.name) else {
                     continue;
                 };
@@ -139,15 +149,17 @@ impl Referee {
                 player.is_benched = false;
                 player.respawn_ms = None;
                 // Some zones count changes of ships and throw out who has many.
-                if pilot.ship != player.ship {
+                // Who still flies may have our order to watch before them.
+                let needs_ship = pilot.ship != player.ship || player.is_sent_out(now_ms);
+                if needs_ship {
                     self.out
                         .push(Do::Order(id, format!("*setship {}", player.ship + 1)));
                 }
-                if pilot.ship != player.ship || pilot.team != field.teams[side] {
+                if needs_ship || pilot.team != field.teams[side] {
                     self.out
                         .push(Do::Order(id, format!("*setfreq {}", field.teams[side])));
                 }
-                let (x, y) = field.spawns[side];
+                let (x, y) = corners[side][seat];
                 self.out.push(Do::Order(id, format!("*warpto {x} {y}")));
                 self.out.push(Do::Order(id, "*shipreset".to_string()));
             }
@@ -164,7 +176,12 @@ impl Referee {
             begins_ms: now_ms + u64::from(count) * 1000,
             said: None,
         };
-        self.line_up(reference, pilots, None);
+        one.base = self.next_base.get(&one.slot).copied().unwrap_or(0);
+        let field = &self.settings.fields[&one.slot];
+        if let Some(base) = one.base_name(field, 0) {
+            self.report_on(reference, &format!("it begins at {base}."));
+        }
+        self.line_up(reference, pilots, None, now_ms);
         self.look_for_everybody(reference, pilots, now_ms);
     }
 
@@ -192,29 +209,46 @@ impl Referee {
         pilots: &Pilots,
         now_ms: u64,
     ) {
+        let is_last = steps.contains(&Step::Over);
         for step in steps {
             let Some(one) = self.matches.get_mut(reference) else {
                 return;
             };
             match step {
+                Step::Out { side, seat } if one.is_waiting((side, seat)) => {
+                    one.players[side][seat].respawn_ms = Some(now_ms + self.settings.respawn_ms);
+                }
                 Step::Out { side, seat } => {
+                    let score = one.score();
+                    let is_for_good = one.fight.needs().returns;
                     let player = &mut one.players[side][seat];
                     player.is_benched = true;
                     player.respawn_ms = None;
-                    if let Some(id) = find(pilots, &player.name) {
+                    let line = format!("{} is out. {score}", player.name);
+                    if let Some(id) = find(pilots, &player.name)
+                        && pilots[&id].ship != WATCHING
+                    {
+                        player.watch_ms = Some(now_ms);
                         self.out.push(Do::Watch(id));
+                    }
+                    if is_for_good {
+                        self.report_on(reference, &line);
                     }
                 }
                 Step::Again { side, seat } => {
                     one.players[side][seat].respawn_ms = Some(now_ms + self.settings.respawn_ms);
                 }
                 Step::Round { winner } => {
-                    let line = match winner {
+                    let mut line = match winner {
                         Some(side) => {
                             format!("{} takes the round. {}", one.side_name(side), one.score())
                         }
                         None => format!("Nobody takes this round. {}", one.score()),
                     };
+                    let field = &self.settings.fields[&one.slot];
+                    if !is_last && let Some(base) = one.base_name(field, 1) {
+                        line.push_str(&format!(". Next: {base}"));
+                    }
                     one.phase = Phase::Pause {
                         until_ms: now_ms + self.settings.pause_ms,
                     };
@@ -225,6 +259,10 @@ impl Referee {
                     self.report_on(reference, &line);
                 }
                 Step::Over => self.report(reference),
+                Step::Void => {
+                    self.report_on(reference, "nobody is left, so this match does not count.");
+                    self.dismiss(reference, pilots, "");
+                }
             }
         }
     }
@@ -237,17 +275,12 @@ impl Referee {
         let mut result = json!({
             "do": "result", "match": reference, "ranks": outcome.ranks, "margin": outcome.margin,
         });
-        // With goals we do not know who scored, and kills are not the point.
-        let is_by_rounds = matches!(self.settings.modes[one.mode].win, Win::Rounds { .. });
-        if is_by_rounds && one.players.iter().any(|side| side.len() > 1) {
-            let mut list = Vec::new();
-            for (side, players) in one.players.iter().enumerate() {
-                for (seat, player) in players.iter().enumerate() {
-                    let did = one.fight.performance(side, seat);
-                    list.push(json!({ "player": key(&player.name), "performance": did }));
-                }
-            }
-            result["pilots"] = json!(list);
+        if one.fight.needs().kills && one.players.iter().any(|side| side.len() > 1) {
+            let did = |(who, player): (At, &Player)| {
+                let did = one.fight.performance(who);
+                json!({ "player": key(&player.name), "performance": did })
+            };
+            result["pilots"] = one.all_seats().map(did).collect();
         }
         one.result = Some(result.clone());
         one.phase = Phase::Reporting;
@@ -286,10 +319,14 @@ impl Referee {
         let shown = &self.settings.modes[one.mode].names[0];
         let ranks = one.fight.outcome().ranks;
         let first: Vec<usize> = (0..ranks.len()).filter(|s| ranks[*s] == 1).collect();
+        // Where staff names the winner there is nothing to count.
+        let is_counted = !one.fight.needs().staff;
         let headline = match first[..] {
+            [side] if !is_counted => format!("{shown}: {} wins", one.side_name(side)),
+            _ if !is_counted => format!("{shown}: a draw"),
             [side] => {
                 // The winner first, as people say it.
-                let mut score = one.fight.score.clone();
+                let mut score = one.fight.score().to_vec();
                 score.swap(0, side);
                 score[1..].sort_by(|a, b| b.cmp(a));
                 let score: Vec<String> = score.iter().map(u32::to_string).collect();
@@ -299,6 +336,7 @@ impl Referee {
             _ => format!("{shown}: a draw, {}", one.score()),
         };
         let mut lines = Vec::new();
+        let mut ratings = BTreeMap::new();
         let empty = Vec::new();
         for change in line["ratings"]
             .as_array()
@@ -311,10 +349,15 @@ impl Referee {
             if let (Some(before), Some(after)) = (before, after) {
                 let name = text(change, "player").to_string();
                 let line = format!("Your rating: {before} -> {after} ({:+}).", after - before);
+                ratings.insert(name.clone(), after);
                 lines.push((name, line));
             }
         }
+        let table = result_lines(one, shown, &ratings);
         self.announce(headline);
+        for line in table {
+            self.announce(line);
+        }
         for (name, line) in lines {
             self.tell(pilots, &name, line);
         }
@@ -326,26 +369,30 @@ impl Referee {
         let Some(one) = self.matches.remove(reference) else {
             return;
         };
-        let teams = self.settings.fields[&one.slot].teams.clone();
-        for (players, seats) in one.players.iter().zip(&one.fight.sides) {
-            for (player, seat) in players.iter().zip(seats) {
-                let Some(home) = player.home else {
-                    continue;
-                };
-                let found = find(pilots, &player.name);
-                if !self.is_open {
-                    self.strays.push(Stray {
-                        name: player.name.clone(),
-                        home,
-                        is_benched: player.is_benched,
-                    });
-                }
-                // Who left for good went their own way.
-                if let Some(id) = found
-                    && (!seat.is_gone || teams.contains(&pilots[&id].team))
-                {
-                    self.send_home(id, home, player.is_benched);
-                }
+        let field = &self.settings.fields[&one.slot];
+        let teams = field.teams.clone();
+        if one.began_ms.is_some() {
+            // The next match goes on with the next base.
+            let next = (one.base + one.turn + 1) % field.bases.len();
+            self.next_base.insert(one.slot.clone(), next);
+        }
+        for (who, player) in one.all_seats() {
+            let Some(home) = player.home else {
+                continue;
+            };
+            let found = find(pilots, &player.name);
+            if !self.is_open {
+                self.strays.push(Stray {
+                    name: player.name.clone(),
+                    home,
+                    is_benched: player.is_benched,
+                });
+            }
+            // Who left for good went their own way.
+            if let Some(id) = found
+                && (!one.fight.seat(who).is_gone || teams.contains(&pilots[&id].team))
+            {
+                self.send_home(id, home, player.is_benched);
             }
         }
         if needs_clearing {
@@ -405,6 +452,9 @@ impl Referee {
                 .collect();
             self.last_mode
                 .retain(|name, _| seats.contains(name) || find(pilots, name).is_some());
+            self.parties
+                .retain(|_, names| names.iter().any(|name| self.last_mode.contains_key(name)));
+            self.tidy_groups(pilots);
         }
         if self.is_open {
             let gone: Vec<String> = self
@@ -420,23 +470,38 @@ impl Referee {
         for reference in self.matches.keys().cloned().collect::<Vec<_>>() {
             self.tick_match(&reference, pilots, now_ms);
         }
+        self.look_around(pilots, now_ms);
         self.done()
     }
 
-    /// Who should fly for a side and has been elsewhere for two seconds. Zones
-    /// drop orders about somebody who is still loading the arena.
+    /// Who should fly for a side and has been elsewhere, or in another ship
+    /// than everybody has to fly, for two seconds. Zones
+    /// drop orders about somebody who is still loading the arena. Who does not
+    /// get a ship in ten seconds is missing.
     pub(super) fn astray(&mut self, reference: &str, pilots: &Pilots, now_ms: u64) -> Vec<String> {
         let Some(one) = self.matches.get_mut(reference) else {
             return Vec::new();
         };
         let teams = &self.settings.fields[&one.slot].teams;
+        let may_watch = !one.fight.needs().ships;
+        let fixed = self.settings.modes[one.mode].ship;
+        let is_right = |p: &Pilot| p.ship != WATCHING && fixed.is_none_or(|s| p.ship == s - 1);
         let mut names = Vec::new();
+        let mut idle = Vec::new();
         for (players, team) in one.players.iter_mut().zip(teams) {
             for player in players {
                 let pilot = find(pilots, &player.name).map(|id| &pilots[&id]);
-                let is_astray = pilot.is_some_and(|p| p.team != *team)
-                    && !player.is_benched
+                let is_astray = pilot.is_some_and(|p| {
+                    !(p.team == *team && is_right(p) || may_watch && p.ship == WATCHING)
+                }) && !player.is_benched
                     && player.missing_since.is_none();
+                let is_idle = is_astray && pilot.is_some_and(|p| p.ship == WATCHING);
+                if !is_idle {
+                    player.idle_ms = None;
+                } else if *player.idle_ms.get_or_insert(now_ms) + IDLE_MS <= now_ms {
+                    idle.push(player.name.clone());
+                    continue;
+                }
                 if !is_astray {
                     player.astray_since = None;
                 } else if *player.astray_since.get_or_insert(now_ms) + 2_000 <= now_ms {
@@ -444,6 +509,9 @@ impl Referee {
                     names.push(player.name.clone());
                 }
             }
+        }
+        for name in idle {
+            self.missing(reference, &name, pilots, now_ms);
         }
         names
     }
@@ -462,6 +530,7 @@ impl Referee {
         // Who has been missing for too long is gone.
         let limit = self.settings.missing_ms;
         let mut gone = Vec::new();
+        let mut returning = Vec::new();
         for (side, players) in one.players.iter_mut().enumerate() {
             for (seat, player) in players.iter_mut().enumerate() {
                 if player
@@ -469,33 +538,50 @@ impl Referee {
                     .is_some_and(|since| since + limit <= now_ms + player.away_ms)
                 {
                     player.missing_since = None;
-                    gone.push((side, seat, player.name.clone()));
+                    let why = if player.returns >= MOST_RETURNS {
+                        "You left this match four times, so you are out of it."
+                    } else {
+                        "You were away for too long, so you are out of this match."
+                    };
+                    gone.push(((side, seat), player.name.clone(), why));
                 }
                 if player.respawn_ms.is_some_and(|at| at <= now_ms) {
                     player.respawn_ms = None;
                     if let Some(id) = find(pilots, &player.name) {
-                        let (x, y) = self.settings.fields[&one.slot].spawns[side];
-                        self.out.push(Do::Order(id, format!("*warpto {x} {y}")));
+                        returning.push((id, (side, seat)));
                     }
                 }
             }
         }
-        for name in self.astray(reference, pilots, now_ms) {
-            self.line_up(reference, pilots, Some(&name));
+        for (id, who) in returning {
+            let (x, y) = one.corner(&self.settings.fields[&one.slot], who);
+            self.out.push(Do::Order(id, format!("*warpto {x} {y}")));
         }
-        for (side, seat, name) in gone {
-            let Some(one) = self.matches.get_mut(reference) else {
-                return;
-            };
-            let steps = one.fight.gone((side, seat), now_ms);
+        // First all of them, and then who won. Or the order of the list would
+        // decide it.
+        if !gone.is_empty() {
+            let seats: Vec<At> = gone.iter().map(|(who, ..)| *who).collect();
+            one.fight.gone(&seats, now_ms);
+        }
+        for name in self.astray(reference, pilots, now_ms) {
+            self.line_up(reference, pilots, Some(&name), now_ms);
+        }
+        for (_, name, why) in gone {
             let request = json!({ "do": "left_early", "match": reference, "player": key(&name) });
             self.ask(request, Asked::Quiet);
             self.report_on(reference, &format!("{name} left the match."));
-            self.follow(reference, steps, pilots, now_ms);
+            self.tell(pilots, &name, why);
         }
+        self.report_missing(reference, now_ms);
+        self.keep_out(reference, pilots, now_ms);
         let Some(one) = self.matches.get_mut(reference) else {
             return;
         };
+        let steps = one.fight.judge(now_ms);
+        if !steps.is_empty() {
+            self.follow(reference, steps, pilots, now_ms);
+            return;
+        }
         match &mut one.phase {
             Phase::Countdown { begins_ms, said } => {
                 // Without an opponent there is nothing to begin. They come
@@ -507,6 +593,11 @@ impl Referee {
                 let left = seconds(begins_ms.saturating_sub(now_ms)) as u32;
                 if left == 0 {
                     one.fight.begin(now_ms);
+                    one.began_ms.get_or_insert(now_ms);
+                    for player in one.players.iter_mut().flatten() {
+                        player.spot = None;
+                        (player.was_outside, player.was_away) = (false, false);
+                    }
                     one.phase = Phase::Playing;
                     self.tell_sides(pilots, reference, "GO!");
                 } else if said.is_none_or(|last| left < last) {
@@ -521,11 +612,12 @@ impl Referee {
             }
             Phase::Pause { until_ms } if *until_ms <= now_ms => {
                 let begins_ms = now_ms + AGAIN_MS;
+                one.turn += 1;
                 one.phase = Phase::Countdown {
                     begins_ms,
                     said: None,
                 };
-                self.line_up(reference, pilots, None);
+                self.line_up(reference, pilots, None, now_ms);
             }
             Phase::Playing => {
                 let steps = one.fight.tick(now_ms);
@@ -534,4 +626,36 @@ impl Referee {
             _ => {}
         }
     }
+}
+
+/// What everybody did, and their new ratings, for the arena.
+fn result_lines(one: &Match, shown: &str, ratings: &BTreeMap<String, i64>) -> Vec<String> {
+    let has_kills = one.fight.needs().kills;
+    let pilot = |(who, player): (At, &Player)| {
+        let seat = one.fight.seat(who);
+        let mut line = player.name.clone();
+        if has_kills {
+            line.push_str(&format!(" {}-{}", seat.kills, seat.deaths));
+        }
+        if let Some(rating) = ratings.get(&key(&player.name)) {
+            line.push_str(&format!(" ({rating})"));
+        }
+        (who.0, line)
+    };
+    let all: Vec<(usize, String)> = one.all_seats().map(pilot).collect();
+    // Teams have lines of their own, and single pilots share one.
+    let is_single = one.players.iter().all(|side| side.len() == 1);
+    let what = if has_kills {
+        "kills-deaths (rating)"
+    } else {
+        "new ratings"
+    };
+    let rows = all.chunk_by(|a, b| is_single || a.0 == b.0);
+    let lines = rows.flat_map(|row| row.chunks(5));
+    lines
+        .map(|part| {
+            let names: Vec<&str> = part.iter().map(|(_, line)| line.as_str()).collect();
+            format!("{shown} {what}: {}", names.join(", "))
+        })
+        .collect()
 }

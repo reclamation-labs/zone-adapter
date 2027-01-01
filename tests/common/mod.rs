@@ -19,7 +19,7 @@ use match_engine_server::token::Token;
 use serde_json::{Value, json};
 use zone_adapter::link::{Link, half, word};
 use zone_adapter::settings::Settings;
-use zone_adapter::zone::{Login, Said, WATCHING, Zone, ZoneEvent};
+use zone_adapter::zone::{Login, Said, Spot, WATCHING, Zone, ZoneEvent};
 
 pub const TOKEN: &str = "a-token-only-for-tests";
 /// Between two looks at a socket. Short timeouts of sockets are long ones on
@@ -37,6 +37,8 @@ struct Guest {
     is_in: bool,
     is_locked: bool,
     hears_kills: bool,
+    /// Whom they look at, if they watch.
+    looks_at: Option<u16>,
     came: Instant,
     /// When they said something, for the limit.
     said: Vec<Instant>,
@@ -160,6 +162,7 @@ fn serve(socket: &UdpSocket, stop: &AtomicBool, orders: &Sender<String>, server:
                     is_in: false,
                     is_locked: false,
                     hears_kills: server == Kind::New,
+                    looks_at: None,
                     came: Instant::now(),
                     said: Vec::new(),
                 };
@@ -267,6 +270,26 @@ fn handle(
             death.extend(me.id.to_le_bytes());
             death.extend([0; 4]);
             all.push(death);
+        }
+        // Where a ship is hears who looks at it.
+        0x03 if me.ship != WATCHING => {
+            let mut place = vec![0; 21];
+            place[0] = 0x05;
+            place[4..6].copy_from_slice(&message[12..14]);
+            place[8..10].copy_from_slice(&me.id.to_le_bytes());
+            place[13] = message[11];
+            place[15..17].copy_from_slice(&message[8..10]);
+            let id = me.id;
+            for guest in guests.values_mut().filter(|g| g.looks_at == Some(id)) {
+                guest.link.send_once(&place);
+            }
+        }
+        0x08 => me.looks_at = half(message, 1),
+        0x10 => {
+            let mut link = vec![0x0E];
+            link.extend(me.id.to_le_bytes());
+            link.extend(&message[1..3]);
+            all.push(link);
         }
         0x18 => {
             if me.is_locked {
@@ -389,6 +412,7 @@ impl Matches {
                 { "mode": "svs-1v1" },
                 { "mode": "eg-baseduel-4v4", "ready_ms": 3000 },
                 { "mode": "pb-1v1" },
+                { "mode": "eg-baseduel-2v2", "ready_ms": 10000 },
             ],
             "places": [
                 { "server": "test", "arena": "public", "slot": "1" },
@@ -573,6 +597,18 @@ impl Tester {
         let killer = self.zone.find(killer).unwrap();
         self.zone.die(killer);
         self.turn();
+    }
+
+    /// Fly in this place for a while, as clients say it again and again.
+    pub fn fly(&mut self, x: u16, y: u16, is_safe: bool, time: Duration) {
+        let began = Instant::now();
+        while began.elapsed() < time {
+            let now = self.began.elapsed().as_millis() as u64;
+            self.zone.place(Spot { x, y, is_safe }, now);
+            for _ in 0..20 {
+                self.turn();
+            }
+        }
     }
 
     pub fn leave(mut self) {

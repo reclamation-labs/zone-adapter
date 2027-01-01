@@ -1,0 +1,96 @@
+name: Release
+
+# A tag such as v0.2.0 makes a draft. A person looks at it and publishes it.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    strategy:
+      matrix:
+        include:
+          # The oldest one that GitHub has, because a program needs the glibc
+          # of the system that built it, or a newer one. It goes in April 2027.
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The tag is the version
+        run: grep -qxF "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - name: Install verified toolchain version
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal
+          rustup default 1.100.0
+      - name: Tests
+        run: cargo test --locked --release
+      - name: Package
+        run: bash tools/package.sh ${{ matrix.target }}
+      - name: Start what was packed
+        env:
+          ZONE_PASSWORD: none
+          MATCH_ENGINE_TOKEN: only-to-read-the-settings
+        run: |
+          cd dist/zone-adapter-*/
+          ./zone-adapter --config examples/base-duel/adapter.json --check
+          ./match-engine-server --config examples/base-duel/match-engine.json --check
+      - name: Keep the package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.target }}
+          path: |
+            dist/*.zip
+            dist/*.tar.gz
+          if-no-files-found: error
+          # For another try of a job that failed later.
+          overwrite: true
+
+  # Only this job can write, and it runs nothing of the repository.
+  draft:
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Take the packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: packages
+          merge-multiple: true
+      - name: SHA-256 of everything
+        working-directory: packages
+        run: sha256sum zone-adapter-* > SHA256SUMS
+      - name: Make the draft
+        run: |
+          if ! is_draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft 2>why); then
+            # Anything but this is a reason to stop.
+            grep -qxF "release not found" why || { cat why >&2; exit 1; }
+            is_draft=none
+          fi
+          case $is_draft in
+            none)
+              gh release create "$GITHUB_REF_NAME" --draft --verify-tag \
+                --title "Zone Adapter ${GITHUB_REF_NAME#v}" --notes "See CHANGELOG.md." ;;
+            true) ;;
+            *)
+              echo "$GITHUB_REF_NAME is published already, and nothing of it changes" >&2
+              exit 1 ;;
+          esac
+          gh release upload "$GITHUB_REF_NAME" packages/* --clobber

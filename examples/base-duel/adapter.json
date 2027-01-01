@@ -1,0 +1,106 @@
+{
+  "zone": {
+    "address": "127.0.0.1:5000",
+    "name": "MatchBot",
+    "password": { "env": "ZONE_PASSWORD" },
+    "arena": "duel"
+  },
+  "match_engine": {
+    "address": "127.0.0.1:7411",
+    "token": { "env": "MATCH_ENGINE_TOKEN" },
+    "server": "my-zone"
+  },
+  "fields": {
+    "1": {
+      "teams": [100, 101],
+      "bases": [
+        {
+          "name": "Canyon",
+          "spawns": [[200, 300], [330, 300]],
+          "waits": [[40, 40], [60, 40]]
+        },
+        {
+          "name": "Harbor",
+          "spawns": [[500, 300], [620, 340]],
+          "waits": [[40, 40], [60, 40]]
+        },
+        {
+          "name": "Foundry",
+          "spawns": [[200, 700], [200, 820]],
+          "waits": [[40, 40], [60, 40]]
+        }
+      ]
+    },
+    "2": {
+      "teams": [200, 201],
+      "bases": [
+        {
+          "name": "Summit",
+          "spawns": [[700, 700], [820, 700]],
+          "waits": [[40, 80], [60, 80]]
+        },
+        {
+          "name": "Quarry",
+          "spawns": [[700, 860], [820, 880]],
+          "waits": [[40, 80], [60, 80]]
+        }
+      ]
+    }
+  },
+  "modes": [
+    {
+      "format": "eg-baseduel-1v1",
+      "names": ["1v1"],
+      "win": {
+        "rounds": 3,
+        "ahead": 1,
+        "decide_ms": 2500,
+        "swap_sides": true,
+        "safe_is_out": true,
+        "dead": "wait"
+      }
+    },
+    {
+      "format": "eg-baseduel-2v2",
+      "names": ["2v2"],
+      "win": {
+        "rounds": 5,
+        "ahead": 2,
+        "decide_ms": 2500,
+        "swap_sides": true,
+        "safe_is_out": true,
+        "dead": "wait"
+      }
+    },
+    {
+      "format": "eg-baseduel-4v4",
+      "names": ["4v4"],
+      "win": {
+        "rounds": 5,
+        "ahead": 2,
+        "decide_ms": 2500,
+        "swap_sides": true,
+        "safe_is_out": true,
+        "dead": "wait"
+      }
+    },
+    {
+      "format": "eg-baseduel-5v5",
+      "names": ["5v5"],
+      "win": {
+        "rounds": 5,
+        "ahead": 2,
+        "decide_ms": 2500,
+        "swap_sides": true,
+        "safe_is_out": true,
+        "dead": "wait"
+      }
+    }
+  ],
+  "staff": ["YourName"],
+  "texts": {
+    "name": "Base Duel League",
+    "greeting": "The Base Duel League is open: 1v1, 2v2, 4v4 and 5v5. Type !queue 4v4, or !help.",
+    "welcome": "Base duels with ratings: !queue 4v4 takes you in, !info says how it works."
+  }
+}

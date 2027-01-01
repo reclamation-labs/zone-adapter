@@ -169,7 +169,7 @@ fn four_against_four_on(kind: Kind, changes: serde_json::Value) {
         pilot.hear("Your rating");
     }
     // The one who shot them all gained more than the others of the side.
-    pilots[0].say("!teams 4v4");
+    pilots[0].say("!even 4v4");
     pilots[0].hear("Even teams for 4v4");
 }
 
@@ -207,7 +207,7 @@ fn who_walks_out_loses_and_who_comes_back_plays_on() {
     b.leave();
     a.hear("Basalt is missing");
     let mut b = Tester::enter(evening.zone.address, "Basalt", 4);
-    a.hear("Basalt is back");
+    b.hear("Welcome back");
     a.hear("1-0");
     a.hear("GO!");
     b.hear("GO!");
@@ -420,4 +420,82 @@ fn only_an_order_is_a_command() {
     bot.zone.order(id, "*setfreq 7");
     bot.turn();
     pilot.until("the order", |p| p.me().1 == 7);
+}
+
+/// Four pilots, two of them friends, at two bases: the rules of a base duel
+/// with what a zone tells of places and of who goes on whose ship.
+#[test]
+fn a_base_duel_with_places_and_friends() {
+    for kind in [Kind::New, Kind::Subgame] {
+        a_base_duel_on(kind);
+    }
+}
+
+fn a_base_duel_on(kind: Kind) {
+    let evening = evening_on(
+        kind,
+        json!({
+            "fields": { "1": { "teams": [10, 11], "bases": [
+                { "spawns": [[100, 200], [300, 200]], "waits": [[10, 20], [30, 20]] },
+                { "spawns": [[500, 600], [700, 600]], "waits": [[50, 60], [70, 60]] },
+            ] } },
+            "modes": [{ "format": "eg-baseduel-2v2", "names": ["2v2"], "win": {
+                "rounds": 3, "decide_ms": 1500, "swap_sides": true, "safe_is_out": true,
+                "reach_tiles": 6, "dead": "wait" } }],
+            "chat_limit": if kind == Kind::Subgame { 8 } else { 200 },
+        }),
+    );
+    let mut pilots: Vec<Tester> = ["Anvil", "Basalt", "Cinder", "Dynamo"]
+        .iter()
+        .map(|name| Tester::enter(evening.zone.address, name, 0))
+        .collect();
+    for pilot in &mut pilots {
+        pilot.until("the bot", |p| p.zone.find("MatchBot").is_some());
+    }
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    pilots[0].say("!group Dynamo");
+    pilots[3].hear("wants to play on a side with you");
+    pilots[3].say("!accept");
+    pilots[0].hear("You are a group");
+    pilots[0].say("!p");
+    pilots[3].hear("put your group in the queue");
+    pilots[1].say("!p");
+    pilots[2].say("!p");
+    for pilot in &mut pilots {
+        pilot.hear("Type !yes");
+        pilot.say("!yes");
+    }
+    for pilot in &mut pilots {
+        pilot.hear("GO!");
+    }
+    let team = pilots[0].me().1;
+    assert_eq!(pilots[3].me().1, team, "friends are on one side");
+    let (us, them) = if team == 10 { (0, 1) } else { (1, 0) };
+    let (own, other) = ([100, 300][us], [100, 300][them]);
+    let moment = std::time::Duration::from_millis(1_500);
+
+    // The first round: shot, back on a friend, and then at the other end.
+    pilots[0].die_by("Basalt");
+    let wait = ZoneEvent::Warped([10, 30][us], 20);
+    pilots[0].until("the place to wait", |p| p.events.contains(&wait));
+    let friend = pilots[0].zone.find("Dynamo").unwrap();
+    pilots[0].zone.attach(friend);
+    pilots[0].turn();
+    pilots[1].hear("Anvil is back in the round");
+    pilots[0].fly(200, 200, false, moment);
+    pilots[0].fly(other, 200, false, moment);
+    pilots[1].hear("Anvil is at the start of the others!");
+    pilots[1].hear("takes the round");
+
+    // The second one is at the other base, from the other end.
+    let start = ZoneEvent::Warped([500, 700][them], 600);
+    pilots[0].until("the other base", |p| p.events.contains(&start));
+    for pilot in &mut pilots {
+        pilot.hear("GO!");
+    }
+    // One is shot and the other hides.
+    pilots[0].die_by("Basalt");
+    pilots[3].fly(600, 600, false, moment);
+    pilots[3].fly(own, 200, true, moment * 2);
+    pilots[1].hear("takes the round. 1-1");
 }

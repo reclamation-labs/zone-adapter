@@ -4,6 +4,8 @@
 
 use super::*;
 
+/// Names on a page of the ladder.
+pub(super) const LADDER_PAGE: usize = 5;
 pub(super) const CALLED_OFF: &str = "This match was called off. No rating changes.";
 
 impl Referee {
@@ -38,22 +40,25 @@ impl Referee {
             Asked::Hello | Asked::Quiet => {}
             Asked::Formats => {
                 let known = line["formats"].as_array().cloned().unwrap_or_default();
-                for mode in &self.settings.modes {
-                    if !known.iter().any(|f| text(f, "format") == mode.format) {
-                        eprintln!(
-                            "zone-adapter: Match Engine Server has no format {}",
-                            mode.format
-                        );
-                    }
-                }
+                self.take_formats(&known);
             }
-            Asked::Join { name, mode, again } => {
+            Asked::Join { names, mode, again } => {
+                let name = &names[0];
                 if is_ok {
-                    self.queued.insert(key(&name), mode);
-                    self.last_mode.insert(key(&name), mode);
+                    let keys: Vec<String> = names.iter().map(|name| key(name)).collect();
+                    for key in &keys {
+                        self.queued.insert(key.clone(), mode);
+                        self.last_mode.insert(key.clone(), mode);
+                    }
+                    if keys.len() > 1 {
+                        self.parties.insert(Self::group_name(&names), keys);
+                    }
+                    if self.leave_if_parted(&Self::group_name(&names), pilots) {
+                        return;
+                    }
                     // Somebody may have left while the answer was on its way.
-                    if find(pilots, &name).is_none() {
-                        self.leave_queue(&name);
+                    if let Some(gone) = names.iter().find(|name| find(pilots, name).is_none()) {
+                        self.leave_queue(&key(gone));
                         return;
                     }
                     let shown = self.settings.modes[mode].names[0].clone();
@@ -63,11 +68,23 @@ impl Referee {
                             "You are in the queue for {shown}. Waiting here: {waiting}. !leave takes you out."
                         );
                         // In one row with the question that may follow at once.
-                        self.tell(pilots, &name, line);
+                        self.tell(pilots, name, line);
+                        for friend in &names[1..] {
+                            let line = format!(
+                                "{name} put your group in the queue for {shown}. !leave takes all of you out."
+                            );
+                            self.tell(pilots, friend, line);
+                        }
                     }
-                } else if !again || code != "already_queued" {
+                } else if !again {
                     let line = self.refusal(&code, line);
-                    self.reply(pilots, &name, line);
+                    self.reply(pilots, name, line);
+                } else if code != "already_queued" {
+                    let line = self.refusal(&code, line);
+                    for name in &names {
+                        self.queued.remove(&key(name));
+                        self.reply(pilots, name, line.clone());
+                    }
                 }
             }
             Asked::Leave { name } => {
@@ -90,14 +107,18 @@ impl Referee {
                 };
                 self.reply(pilots, &to, line);
             }
-            Asked::Top { to, mode } => {
+            Asked::Top { to, mode, page } => {
                 let shown = self.settings.modes[mode].names[0].clone();
                 let players = line["players"].as_array().cloned().unwrap_or_default();
+                let skipped = (page - 1) * LADDER_PAGE;
                 if players.is_empty() {
                     let line = format!("Nobody has finished the placement matches of {shown} yet.");
                     self.reply(pilots, &to, line);
+                } else if players.len() <= skipped {
+                    let line = format!("The ladder of {shown} has no page {page}.");
+                    self.reply(pilots, &to, line);
                 }
-                for (at, player) in players.iter().enumerate() {
+                for (at, player) in players.iter().enumerate().skip(skipped) {
                     let value = player["proven"].as_i64().or(player["rating"].as_i64());
                     let line = format!(
                         "{}. {}  {}",
@@ -184,6 +205,58 @@ impl Referee {
         }
     }
 
+    /// Who alone waits is a group with their own name.
+    fn party(&self, group: &str) -> Vec<String> {
+        let party = self.parties.get(group).cloned();
+        party.unwrap_or_else(|| vec![group.to_string()])
+    }
+
+    /// Friends who are no group any more do not wait as one. Somebody may have
+    /// left while the engine had them in a match.
+    fn leave_if_parted(&mut self, group: &str, pilots: &Pilots) -> bool {
+        let party = self.party(group);
+        let is_with = |one: &String, all: &[String]| all.iter().any(|name| same(name, one));
+        let friends = self.group_of(&party[0]);
+        if party.iter().all(|one| is_with(one, &friends)) {
+            return false;
+        }
+        self.parties.remove(group);
+        let parted = party.iter().find(|one| self.group_of(one).len() == 1);
+        self.leave_queue(parted.unwrap_or(&party[0]));
+        for name in &party {
+            self.queued.remove(name);
+            let line = "Your group is not the same any more, so it is out of the queue.";
+            self.reply(pilots, name, line);
+        }
+        true
+    }
+
+    /// A mode is open if the engine has it, and if all fields have room for
+    /// its sides: the engine may choose any of them.
+    fn take_formats(&mut self, known: &[Value]) {
+        self.formats.clear();
+        self.closed.clear();
+        let fields = self.settings.fields.values();
+        let room = fields.map(|f| f.teams.len()).min().unwrap_or(0);
+        for (at, mode) in self.settings.modes.iter().enumerate() {
+            let name = &mode.format;
+            let found = known.iter().find(|f| text(f, "format") == name);
+            let sides = found
+                .and_then(|f| f["sides"].as_array())
+                .map_or(0, Vec::len);
+            if let Some(format) = found.filter(|_| sides <= room) {
+                self.formats.insert(at, format.clone());
+                continue;
+            }
+            self.closed.insert(at);
+            if found.is_none() {
+                eprintln!("zone-adapter: Match Engine Server has no format {name}");
+            } else {
+                eprintln!("zone-adapter: {name} has {sides} sides, and a field has {room} teams");
+            }
+        }
+    }
+
     fn greeted(&mut self, run: String, pilots: &Pilots) {
         let is_new = self.run.replace(run.clone()) != Some(run);
         self.is_engine_ready = true;
@@ -207,8 +280,11 @@ impl Referee {
                 self.call_off(&reference, pilots, why);
             }
             // The queue is gone too, but we know who was in it.
-            for (name, mode) in self.queued.clone() {
-                self.join(&name, mode, true);
+            let mut waiting = self.queued.clone();
+            while let Some((name, mode)) = waiting.pop_first() {
+                let group = self.group_of(&name);
+                waiting.retain(|other, _| !group.iter().any(|one| same(one, other)));
+                self.join(group, mode, true);
             }
         }
         self.ask(json!({ "do": "matches" }), Asked::Matches);
@@ -308,6 +384,7 @@ impl Referee {
     pub(super) fn refusal(&self, code: &str, line: &Value) -> String {
         match code {
             "already_queued" => "You are in the queue already. !leave takes you out.".to_string(),
+            "group_too_large" => "Your group is too large for this.".to_string(),
             "in_match" => "You are in a match.".to_string(),
             "queue_full" => "The queue is full. Try again soon.".to_string(),
             "blocked" => {
@@ -327,14 +404,30 @@ impl Referee {
     pub(super) fn event(&mut self, line: &Value, pilots: &Pilots) {
         let reference = text(line, "match").to_string();
         match text(line, "event") {
-            // Everybody queues alone here, and is a group with their own name.
-            "left_queue" | "dissolved" => {
-                self.queued.remove(text(line, "group"));
+            kind @ ("left_queue" | "dissolved") => {
+                let party = self.party(text(line, "group"));
+                let who = shown_name(pilots, text(line, "player"));
+                let why = if kind == "dissolved" {
+                    "Somebody of your group was not ready, so it is out of the queue.".to_string()
+                } else {
+                    format!("{who} took your group out of the queue.")
+                };
+                for name in &party {
+                    self.queued.remove(name);
+                    if party.len() > 1 && !same(name, &who) {
+                        self.reply(pilots, name, why.clone());
+                    }
+                }
             }
             "requeued" => {
-                let name = text(line, "group");
-                if let Some(mode) = self.last_mode.get(name) {
-                    self.queued.insert(name.to_string(), *mode);
+                let group = text(line, "group");
+                if self.leave_if_parted(group, pilots) {
+                    return;
+                }
+                for name in self.party(group) {
+                    if let Some(mode) = self.last_mode.get(&name) {
+                        self.queued.insert(name, *mode);
+                    }
                 }
             }
             "match_formed" if self.is_ours(line) => self.formed(line, pilots),

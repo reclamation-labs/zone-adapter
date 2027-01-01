@@ -90,10 +90,47 @@ pub enum ZoneEvent {
         kind: Said,
         text: String,
     },
+    /// A ship told where it is. Such messages may get lost, and the zone sends
+    /// those of ships that are near to what the bot looks at.
+    Moved {
+        id: u16,
+        at: Spot,
+    },
+    /// Somebody goes on another ship of their team.
+    Attached {
+        id: u16,
+        to: u16,
+    },
     /// The zone put this ship somewhere, in tiles.
     Warped(u16, u16),
     /// The connection is over.
     Lost(String),
+}
+
+/// Where a ship is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Spot {
+    /// In tiles.
+    pub x: u16,
+    pub y: u16,
+    /// In a safe zone, as the client of the pilot says.
+    pub is_safe: bool,
+}
+
+impl Spot {
+    /// The bit for a safe zone, among those for cloak and the like.
+    const SAFE: u8 = 1 << 5;
+    /// Ships tell their place in pixels.
+    const TILE: u16 = 16;
+
+    /// Nothing for a ship that waits for its return: it is nowhere.
+    fn read(x: u16, y: u16, flags: u8) -> Option<Self> {
+        (x != u16::MAX || y != u16::MAX).then_some(Self {
+            x: x / Self::TILE,
+            y: y / Self::TILE,
+            is_safe: flags & Self::SAFE != 0,
+        })
+    }
 }
 
 pub struct Zone {
@@ -242,6 +279,37 @@ impl Zone {
         self.link.send(&message);
     }
 
+    /// Tell the zone where this ship is. For a bot that watches it is where it
+    /// looks, and the zone tells it of the ships around there.
+    pub fn place(&mut self, at: Spot, now_ms: u64) {
+        let Some(time) = self.link.their_time(now_ms) else {
+            return;
+        };
+        let (x, y) = (at.x * Spot::TILE + 8, at.y * Spot::TILE + 8);
+        let mut message = vec![0x03, 0];
+        message.extend(time.to_le_bytes());
+        message.extend([0; 2]);
+        message.extend(y.to_le_bytes());
+        message.extend([0, if at.is_safe { Spot::SAFE } else { 0 }]);
+        message.extend(x.to_le_bytes());
+        // No speed, no bounty, some energy and no weapon.
+        message.extend([0, 0, 0, 0, 0xE8, 0x03, 0, 0]);
+        message[10] = message.iter().fold(0, |sum, byte| sum ^ byte);
+        self.link.send_once(&message);
+    }
+
+    /// Look over the shoulder of this pilot: the zone then tells where they are.
+    pub fn watch(&mut self, id: u16) {
+        let [low, high] = id.to_le_bytes();
+        self.link.send(&[0x08, low, high]);
+    }
+
+    /// Go on the ship of a teammate. For tests, like [`Self::die`].
+    pub fn attach(&mut self, to: u16) {
+        let [low, high] = to.to_le_bytes();
+        self.link.send(&[0x10, low, high]);
+    }
+
     pub fn leave(&mut self) {
         self.link.close();
         self.is_over = true;
@@ -365,6 +433,20 @@ impl Zone {
                     events.push(ZoneEvent::Left(id, pilot));
                 }
             }
+            0x05 => {
+                let at = Spot::read(half(data, 4)?, half(data, 15)?, *data.get(13)?)?;
+                let id = half(data, 8)?;
+                events.push(ZoneEvent::Moved { id, at });
+            }
+            0x28 => {
+                let at = Spot::read(half(data, 4)?, half(data, 12)?, *data.get(9)?)?;
+                let id = u16::from(data[8]);
+                events.push(ZoneEvent::Moved { id, at });
+            }
+            0x0E => events.push(ZoneEvent::Attached {
+                id: half(data, 1)?,
+                to: half(data, 3)?,
+            }),
             0x06 => events.push(ZoneEvent::Died {
                 killer: half(data, 2)?,
                 killed: half(data, 4)?,

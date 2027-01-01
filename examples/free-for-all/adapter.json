@@ -1,0 +1,30 @@
+{
+  "zone": {
+    "address": "127.0.0.1:5000",
+    "name": "MatchBot",
+    "password": { "env": "ZONE_PASSWORD" },
+    "arena": "ffa"
+  },
+  "match_engine": {
+    "address": "127.0.0.1:7411",
+    "token": { "env": "MATCH_ENGINE_TOKEN" },
+    "server": "my-zone"
+  },
+  "fields": {
+    "1": {
+      "teams": [100, 101, 102, 103, 104, 105, 106, 107],
+      "spawns": [
+        [400, 400],
+        [512, 360],
+        [620, 400],
+        [660, 512],
+        [620, 620],
+        [512, 660],
+        [400, 620],
+        [360, 512]
+      ]
+    }
+  },
+  "modes": [{ "format": "ffa-8", "names": ["ffa"], "win": { "elimination": 3 }, "match_minutes": 20 }],
+  "staff": ["YourName"]
+}

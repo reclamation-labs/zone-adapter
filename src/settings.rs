@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
+use crate::fight::{self, Way};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Problem {
     pub field: String,
@@ -14,7 +16,7 @@ pub struct Problem {
 }
 
 impl Problem {
-    fn new(field: impl Into<String>, text: impl Into<String>) -> Self {
+    pub(crate) fn new(field: impl Into<String>, text: impl Into<String>) -> Self {
         Self {
             field: field.into(),
             text: text.into(),
@@ -53,40 +55,54 @@ impl Secret {
     }
 }
 
-/// How a match is won.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Win {
-    /// First to so many rounds. A round goes to the last side with somebody
-    /// flying, and everybody has so many lives in it.
-    Rounds { to: u32, lives: u32 },
-    /// First to so many goals, and ahead by so many.
-    Goals { to: u32, ahead: u32 },
-}
-
 /// A kind of match that pilots can queue for.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Mode {
     /// The name in the settings of Match Engine Server.
     pub format: String,
     /// What pilots type. The first one is shown.
     pub names: Vec<String>,
-    pub win: Win,
+    /// How a match is won.
+    pub win: Box<dyn Way>,
     /// From 1 to 8, if everybody has to fly the same.
     pub ship: Option<u8>,
     pub round_ms: Option<u64>,
     pub match_ms: Option<u64>,
 }
 
-/// A place for one match: a base or a box, with a team number and a corner for
-/// each side.
+/// A place for one match, with a team number for each side. It has one base or
+/// box, or several that take turns.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Field {
     pub teams: Vec<u16>,
-    /// In tiles.
-    pub spawns: Vec<(u16, u16)>,
+    pub bases: Vec<Base>,
 }
 
+/// Where each side starts, in tiles.
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Base {
+    pub name: String,
+    pub spawns: Vec<Tile>,
+    /// Where those who are out wait, if they do.
+    pub waits: Option<Vec<Tile>>,
+}
+
+pub type Tile = (u16, u16);
+
+/// The words of the zone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Texts {
+    /// Of the league or of whatever the matches are called.
+    pub name: String,
+    /// To the arena when the bot opens.
+    pub greeting: Option<String>,
+    /// To a pilot who comes into the arena.
+    pub welcome: Option<String>,
+    /// What `!info` says, in place of our own lines.
+    pub info: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
 pub struct Settings {
     pub zone_address: String,
     pub name: String,
@@ -100,6 +116,7 @@ pub struct Settings {
     /// By the slot of the place.
     pub fields: BTreeMap<String, Field>,
     pub modes: Vec<Mode>,
+    pub texts: Texts,
     /// Ask everybody whether they are ready, or take it from their queueing.
     pub ready_check: bool,
     /// Pilots who may give the bot orders, in small letters.
@@ -139,6 +156,7 @@ impl Settings {
             arena,
             fields: fields(&mut all)?,
             modes: modes(&mut all)?,
+            texts: texts(&mut all)?,
             ready_check: all.flag_or("ready_check", true)?,
             staff: names(&mut all, "staff")?,
             countdown_s: all.number_or("countdown_s", 5, 1, 30)? as u32,
@@ -165,14 +183,42 @@ impl Settings {
             }
         }
         for (at, mode) in settings.modes.iter().enumerate() {
-            if matches!(mode.win, Win::Goals { .. }) && settings.fields.len() > 1 {
-                return Err(Problem::new(
-                    format!("modes[{at}].win"),
-                    "goals need an arena with one field, because the zone does not say on which one a goal was",
-                ));
-            }
+            settings.check_win(mode, &format!("modes[{at}].win"))?;
         }
         Ok(settings)
+    }
+
+    /// Whether every field has what this way to win needs.
+    fn check_win(&self, mode: &Mode, path: &str) -> Result<(), Problem> {
+        let needs = mode.win.needs();
+        if needs.staff && mode.match_ms.is_some() {
+            let text = "cannot go with \"staff\", because only staff knows who is ahead";
+            return Err(Problem::new(path.replace(".win", ".match_minutes"), text));
+        }
+        if needs.one_field && self.fields.len() > 1 {
+            return Err(Problem::new(
+                path,
+                "goals need an arena with one field, because the zone does not say on which one a goal was",
+            ));
+        }
+        for (slot, field) in &self.fields {
+            for base in &field.bases {
+                if needs.waits && base.waits.is_none() {
+                    let text = format!("who is out needs \"waits\" in every base of field {slot}");
+                    return Err(Problem::new(format!("{path}.dead"), text));
+                }
+                let spawns = base.spawns.iter().enumerate();
+                let mut pairs =
+                    spawns.flat_map(|(at, a)| base.spawns[..at].iter().map(move |b| (a, b)));
+                let is_near = |a: &Tile, b: &Tile| needs.reach.is_some_and(|r| near(*a, *b, r));
+                if pairs.any(|(a, b)| is_near(a, b)) {
+                    let text =
+                        format!("two starts in field {slot} are nearer to each other than this");
+                    return Err(Problem::new(format!("{path}.reach_tiles"), text));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The mode a pilot means.
@@ -183,6 +229,60 @@ impl Settings {
         };
         self.modes.iter().position(is_it)
     }
+}
+
+/// Whether two places are at most so many tiles apart.
+pub(crate) fn near(a: Tile, b: Tile, tiles: u16) -> bool {
+    let apart = |a: u16, b: u16| u64::from(a.abs_diff(b)).pow(2);
+    apart(a.0, b.0) + apart(a.1, b.1) <= u64::from(tiles).pow(2)
+}
+
+/// What a zone says with our mouth. It goes the way of all chat, so it cannot
+/// become a command, and here it must fit in a line.
+fn texts(all: &mut Fields) -> Result<Texts, Problem> {
+    const MOST: usize = 200;
+    if !all.has("texts") {
+        all.fields
+            .insert("texts".to_string(), Value::Object(Map::new()));
+    }
+    let mut texts = all.object("texts")?;
+    let check = |path: &str, line: String| {
+        let is_shown = |c: char| matches!(u32::from(c), 32..=126 | 160..=255);
+        if line.chars().count() <= MOST && line.chars().all(is_shown) {
+            Ok(line)
+        } else {
+            let text = format!("must be one line of up to {MOST} letters that the game can show");
+            Err(Problem::new(path, text))
+        }
+    };
+    let line = |texts: &mut Fields, name: &str| -> Result<Option<String>, Problem> {
+        let text = texts.has(name).then(|| texts.text(name)).transpose()?;
+        text.map(|text| check(&texts.path(name), text)).transpose()
+    };
+    let name = line(&mut texts, "name")?.unwrap_or_else(|| "Matches".to_string());
+    let greeting = line(&mut texts, "greeting")?;
+    let welcome = line(&mut texts, "welcome")?;
+    let path = texts.path("info");
+    let mut info = Vec::new();
+    for value in array(
+        texts.optional("info").unwrap_or(Value::Array(Vec::new())),
+        &path,
+    )? {
+        match value {
+            Value::String(text) if !text.trim().is_empty() => info.push(check(&path, text)?),
+            _ => return Err(Problem::new(path, "must be a list of lines")),
+        }
+    }
+    if info.len() > 10 {
+        return Err(Problem::new(path, "has more than 10 lines"));
+    }
+    texts.end()?;
+    Ok(Texts {
+        name,
+        greeting,
+        welcome,
+        info,
+    })
 }
 
 fn secret(from: &mut Fields, name: &str, folder: &Path) -> Result<Secret, Problem> {
@@ -222,31 +322,76 @@ fn fields(all: &mut Fields) -> Result<BTreeMap<String, Field>, Problem> {
             }
             taken.push(*team);
         }
-        let path = field.path("spawns");
-        let mut spawns = Vec::new();
-        for (at, spawn) in array(field.needed("spawns")?, &path)?
-            .into_iter()
-            .enumerate()
-        {
-            let path = format!("{path}[{at}]");
-            match numbers(spawn, &path, 1_022)?.as_slice() {
-                &[x, y] if x > 0 && y > 0 => spawns.push((x, y)),
-                _ => return Err(Problem::new(path, "must be [x, y] in tiles from 1 to 1022")),
-            }
-        }
-        if teams.len() < 2 || teams.len() != spawns.len() {
+        let bases = bases(&mut field)?;
+        if teams.len() < 2 || bases.iter().any(|base| base.spawns.len() != teams.len()) {
             return Err(Problem::new(
                 format!("fields.{slot}"),
                 "needs two or more teams, and a spawn for each",
             ));
         }
         field.end()?;
-        fields.insert(slot, Field { teams, spawns });
+        fields.insert(slot, Field { teams, bases });
     }
     if fields.is_empty() {
         return Err(Problem::new("fields", "is empty"));
     }
     Ok(fields)
+}
+
+/// Either a list of bases, or the places of a single one.
+fn bases(field: &mut Fields) -> Result<Vec<Base>, Problem> {
+    if !field.has("bases") {
+        return Ok(vec![base(field, String::new())?]);
+    }
+    let path = field.path("bases");
+    let mut bases = Vec::new();
+    for (at, value) in array(field.needed("bases")?, &path)?
+        .into_iter()
+        .enumerate()
+    {
+        let mut one = Fields::new(value, &format!("{path}[{at}]"))?;
+        let name = one.text_or("name", &format!("base {}", at + 1))?;
+        if name.len() > 24 || !name.chars().all(|c| matches!(c, ' '..='~')) {
+            let text = "has more than 24 letters, or strange ones";
+            return Err(Problem::new(one.path("name"), text));
+        }
+        bases.push(base(&mut one, name)?);
+        one.end()?;
+    }
+    if bases.is_empty() {
+        return Err(Problem::new(path, "is empty"));
+    }
+    Ok(bases)
+}
+
+fn base(from: &mut Fields, name: String) -> Result<Base, Problem> {
+    let spawns = tiles(from, "spawns")?;
+    let waits = from
+        .has("waits")
+        .then(|| tiles(from, "waits"))
+        .transpose()?;
+    if waits.as_ref().is_some_and(|w| w.len() != spawns.len()) {
+        let text = "must have a place for each spawn";
+        return Err(Problem::new(from.path("waits"), text));
+    }
+    Ok(Base {
+        name,
+        spawns,
+        waits,
+    })
+}
+
+fn tiles(from: &mut Fields, name: &str) -> Result<Vec<Tile>, Problem> {
+    let path = from.path(name);
+    let mut tiles = Vec::new();
+    for (at, tile) in array(from.needed(name)?, &path)?.into_iter().enumerate() {
+        let path = format!("{path}[{at}]");
+        match numbers(tile, &path, 1_022)?.as_slice() {
+            &[x, y] if x > 0 && y > 0 => tiles.push((x, y)),
+            _ => return Err(Problem::new(path, "must be [x, y] in tiles from 1 to 1022")),
+        }
+    }
+    Ok(tiles)
 }
 
 fn modes(all: &mut Fields) -> Result<Vec<Mode>, Problem> {
@@ -276,24 +421,7 @@ fn modes(all: &mut Fields) -> Result<Vec<Mode>, Problem> {
                 format!("{format:?} is another mode already"),
             ));
         }
-        let mut win = mode.object("win")?;
-        let how = match (win.optional("rounds"), win.optional("goals")) {
-            (Some(rounds), None) => Win::Rounds {
-                to: number(&rounds, &win.path("rounds"), 1, 99)? as u32,
-                lives: win.number_or("lives", 1, 1, 99)? as u32,
-            },
-            (None, Some(goals)) => Win::Goals {
-                to: number(&goals, &win.path("goals"), 1, 99)? as u32,
-                ahead: win.number_or("ahead", 1, 1, 99)? as u32,
-            },
-            _ => {
-                return Err(Problem::new(
-                    mode.path("win"),
-                    "must have \"rounds\" or \"goals\"",
-                ));
-            }
-        };
-        win.end()?;
+        let win = fight::read(mode.needed("win")?, &mode.path("win"))?;
         let minutes = |mode: &mut Fields, name: &str| -> Result<Option<u64>, Problem> {
             let path = mode.path(name);
             let value = mode.optional(name);
@@ -307,7 +435,7 @@ fn modes(all: &mut Fields) -> Result<Vec<Mode>, Problem> {
         modes.push(Mode {
             format,
             names,
-            win: how,
+            win,
             ship,
             round_ms: minutes(&mut mode, "round_minutes")?,
             match_ms: minutes(&mut mode, "match_minutes")?,
@@ -352,13 +480,13 @@ fn number(value: &Value, path: &str, min: u64, max: u64) -> Result<u64, Problem>
 }
 
 /// The fields of an object, each to be taken once.
-struct Fields {
+pub(crate) struct Fields {
     fields: Map<String, Value>,
     path: String,
 }
 
 impl Fields {
-    fn new(value: Value, path: &str) -> Result<Self, Problem> {
+    pub fn new(value: Value, path: &str) -> Result<Self, Problem> {
         match value {
             Value::Object(fields) => Ok(Self {
                 fields,
@@ -371,12 +499,16 @@ impl Fields {
         }
     }
 
-    fn path(&self, name: &str) -> String {
+    pub fn path(&self, name: &str) -> String {
         if self.path.is_empty() {
             name.to_string()
         } else {
             format!("{}.{name}", self.path)
         }
+    }
+
+    pub fn has(&self, name: &str) -> bool {
+        self.fields.contains_key(name)
     }
 
     fn optional(&mut self, name: &str) -> Option<Value> {
@@ -400,15 +532,15 @@ impl Fields {
         }
     }
 
-    fn text_or(&mut self, name: &str, other: &str) -> Result<String, Problem> {
-        if self.fields.contains_key(name) {
+    pub fn text_or(&mut self, name: &str, other: &str) -> Result<String, Problem> {
+        if self.has(name) {
             self.text(name)
         } else {
             Ok(other.to_string())
         }
     }
 
-    fn flag_or(&mut self, name: &str, other: bool) -> Result<bool, Problem> {
+    pub fn flag_or(&mut self, name: &str, other: bool) -> Result<bool, Problem> {
         match self.optional(name) {
             None => Ok(other),
             Some(Value::Bool(flag)) => Ok(flag),
@@ -416,14 +548,24 @@ impl Fields {
         }
     }
 
-    fn number_or(&mut self, name: &str, other: u64, min: u64, max: u64) -> Result<u64, Problem> {
+    pub fn number(&mut self, name: &str, min: u64, max: u64) -> Result<u64, Problem> {
+        number(&self.needed(name)?, &self.path(name), min, max)
+    }
+
+    pub fn number_or(
+        &mut self,
+        name: &str,
+        other: u64,
+        min: u64,
+        max: u64,
+    ) -> Result<u64, Problem> {
         match self.optional(name) {
             None => Ok(other),
             Some(value) => number(&value, &self.path(name), min, max),
         }
     }
 
-    fn end(self) -> Result<(), Problem> {
+    pub fn end(self) -> Result<(), Problem> {
         match self.fields.keys().next() {
             None => Ok(()),
             Some(name) => Err(Problem::new(self.path(name), "is not a setting")),
